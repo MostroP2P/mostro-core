@@ -257,6 +257,10 @@ pub enum BondState {
     Locked,
     /// The bond went back to the bonded party.
     Released,
+    /// The bond was slashed, but its hold invoice is not settled yet: the
+    /// daemon keeps retrying. It moves on to `PendingPayout`, or to
+    /// `Released` if the hold invoice expires first.
+    PendingSettle,
     /// The bond was slashed and its payout to the counterparty is pending.
     PendingPayout,
     /// The bond was slashed and paid out.
@@ -691,6 +695,7 @@ mod tests {
             (BondState::Requested, "requested"),
             (BondState::Locked, "locked"),
             (BondState::Released, "released"),
+            (BondState::PendingSettle, "pending-settle"),
             (BondState::PendingPayout, "pending-payout"),
             (BondState::Slashed, "slashed"),
             (BondState::Forfeited, "forfeited"),
