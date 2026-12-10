@@ -473,6 +473,26 @@ pub struct PaymentFailedInfo {
     pub payment_retries_interval: u32,
 }
 
+/// Proof of the payout to the buyer.
+///
+/// Sent inside a [`Payload::PayoutProof`] so the buyer knows which invoice
+/// Mostro paid and holds the preimage that proves it. The payment hash is
+/// not carried: it is part of the invoice.
+///
+/// Unknown fields are ignored at deserialization time, so fields can be
+/// added later without breaking the clients of that day.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct PayoutProof {
+    /// The BOLT11 invoice Mostro paid. For a Lightning address, the invoice
+    /// Mostro obtained from it.
+    pub payment_request: String,
+    /// Payment preimage, hex encoded.
+    pub preimage: String,
+    /// Sats paid to the buyer, routing fees excluded. Needed because the
+    /// invoice may carry no amount.
+    pub amount: Amount,
+}
+
 /// Row-mapper used by `mostrod` when fetching metadata for session restore.
 ///
 /// Not intended as a general-purpose order representation — field names are
@@ -835,6 +855,9 @@ pub enum Payload {
     /// The real state of an order, carried by [`Action::AdminOrderInfo`]
     /// from Mostro to the admin or solver who asked. See [`OrderInfo`].
     OrderInfo(OrderInfo),
+    /// The invoice Mostro paid to the buyer, with its preimage and amount.
+    /// See [`PayoutProof`].
+    PayoutProof(PayoutProof),
 }
 
 #[allow(dead_code)]
@@ -1026,6 +1049,7 @@ impl MessageKind {
                         | Some(Payload::PaymentHistory(_))
                         | Some(Payload::UserInfo(_))
                         | Some(Payload::OrderInfo(_))
+                        | Some(Payload::PayoutProof(_))
                 )
             }
             Action::LastTradeIndex | Action::RestoreSession => self.payload.is_none(),
@@ -1138,7 +1162,7 @@ impl MessageKind {
 mod test {
     use crate::message::{
         Action, BondPayoutRequest, CashuLockProof, CashuProofSignature, Message, MessageKind,
-        Payload, Peer,
+        Payload, PayoutProof, Peer,
     };
     use crate::order::SmallOrder;
     use crate::order_info::{
@@ -2395,6 +2419,53 @@ mod test {
                     "{action:?} must reject Payload::OrderInfo (id: {order_id:?})"
                 );
             }
+        }
+    }
+
+    fn sample_payout_proof() -> PayoutProof {
+        PayoutProof {
+            payment_request: "lnbc1500n1pexample".to_string(),
+            preimage: "ab".repeat(32),
+            amount: 150_000,
+        }
+    }
+
+    #[test]
+    fn test_payout_proof_wire_format() {
+        let payload = Payload::PayoutProof(sample_payout_proof());
+        let json = serde_json::to_value(&payload).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "payout_proof": {
+                    "payment_request": "lnbc1500n1pexample",
+                    "preimage": "ab".repeat(32),
+                    "amount": 150_000,
+                }
+            })
+        );
+
+        match serde_json::from_value::<Payload>(json).unwrap() {
+            Payload::PayoutProof(proof) => assert_eq!(proof, sample_payout_proof()),
+            other => panic!("expected a PayoutProof payload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_payout_proof_ignores_unknown_fields() {
+        // A newer daemon may add fields; a client built with this version
+        // must still read the ones it knows.
+        let json = serde_json::json!({
+            "payout_proof": {
+                "payment_request": "lnbc1500n1pexample",
+                "preimage": "ab".repeat(32),
+                "amount": 150_000,
+                "added_later": "ignored",
+            }
+        });
+        match serde_json::from_value::<Payload>(json).unwrap() {
+            Payload::PayoutProof(proof) => assert_eq!(proof, sample_payout_proof()),
+            other => panic!("expected a PayoutProof payload, got {other:?}"),
         }
     }
 
