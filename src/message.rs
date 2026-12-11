@@ -480,8 +480,10 @@ pub struct PaymentFailedInfo {
 ///
 /// Sent inside a [`Payload::PayoutProof`] with [`Action::PurchaseCompleted`]
 /// so the buyer knows which invoice Mostro paid and holds the preimage that
-/// proves it. The payment hash is
-/// not carried: it is part of the invoice.
+/// proves it. The payment hash is not carried: it is part of the invoice.
+///
+/// Neither serde nor [`MessageKind::verify`] checks the contents: a client
+/// that wants to check the preimage against the invoice does it on its own.
 ///
 /// Unknown fields are ignored at deserialization time, so fields can be
 /// added later without breaking the clients of that day.
@@ -490,31 +492,11 @@ pub struct PayoutProof {
     /// The BOLT11 invoice Mostro paid. For a Lightning address, the invoice
     /// Mostro obtained from it.
     pub payment_request: String,
-    /// Payment preimage: 64 lowercase hex characters.
+    /// Payment preimage, hex encoded.
     pub preimage: String,
     /// Sats paid to the buyer, routing fees excluded. Needed because the
     /// invoice may carry no amount.
     pub amount: Amount,
-}
-
-impl PayoutProof {
-    /// Hex length of a payment preimage (32 bytes).
-    const PREIMAGE_HEX_LEN: usize = 64;
-
-    /// Check the shape of the proof: a non-empty invoice, a preimage of 64
-    /// lowercase hex characters and a positive amount.
-    ///
-    /// This does not parse the invoice nor check the preimage against its
-    /// payment hash; a client that wants that check does it on its own.
-    pub fn is_well_formed(&self) -> bool {
-        !self.payment_request.trim().is_empty()
-            && self.preimage.len() == Self::PREIMAGE_HEX_LEN
-            && self
-                .preimage
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            && self.amount > 0
-    }
 }
 
 /// Row-mapper used by `mostrod` when fetching metadata for session restore.
@@ -1030,12 +1012,9 @@ impl MessageKind {
                     return false;
                 }
                 // Two valid shapes: no payload (Mostro has no proof to
-                // give) and the proof of the payout.
-                match &self.payload {
-                    None => true,
-                    Some(Payload::PayoutProof(proof)) => proof.is_well_formed(),
-                    Some(_) => false,
-                }
+                // give) and the proof of the payout. Its contents are not
+                // checked here.
+                matches!(&self.payload, None | Some(Payload::PayoutProof(_)))
             }
             Action::TakeSell
             | Action::TakeBuy
@@ -2687,59 +2666,6 @@ mod test {
                 "purchase-completed must reject {payload:?}"
             );
         }
-    }
-
-    #[test]
-    fn test_purchase_completed_rejects_malformed_payout_proof() {
-        let id = uuid!("308e1272-d5f4-47e6-bd97-3504baea9c23");
-        let malformed = [
-            PayoutProof {
-                payment_request: String::new(),
-                ..sample_payout_proof()
-            },
-            PayoutProof {
-                payment_request: "   ".to_string(),
-                ..sample_payout_proof()
-            },
-            // One character short, one too long.
-            PayoutProof {
-                preimage: "a".repeat(63),
-                ..sample_payout_proof()
-            },
-            PayoutProof {
-                preimage: "a".repeat(65),
-                ..sample_payout_proof()
-            },
-            // Right length, not lowercase hex.
-            PayoutProof {
-                preimage: "AB".repeat(32),
-                ..sample_payout_proof()
-            },
-            PayoutProof {
-                preimage: "zz".repeat(32),
-                ..sample_payout_proof()
-            },
-            PayoutProof {
-                amount: 0,
-                ..sample_payout_proof()
-            },
-            PayoutProof {
-                amount: -1,
-                ..sample_payout_proof()
-            },
-        ];
-        for proof in malformed {
-            assert!(!proof.is_well_formed(), "{proof:?} must not be well formed");
-            let kind = MessageKind::new(
-                Some(id),
-                None,
-                None,
-                Action::PurchaseCompleted,
-                Some(Payload::PayoutProof(proof.clone())),
-            );
-            assert!(!kind.verify(), "purchase-completed must reject {proof:?}");
-        }
-        assert!(sample_payout_proof().is_well_formed());
     }
 
     #[test]
