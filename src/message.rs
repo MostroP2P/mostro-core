@@ -109,7 +109,10 @@ pub enum Action {
     /// the client can stop prompting the user for an invoice.
     /// Payload: [`Payload::Order`] (amount = counterparty share).
     BondInvoiceAccepted,
-    /// Trade completed successfully.
+    /// Trade completed successfully (Mostro → buyer): the payout to the
+    /// buyer succeeded.
+    /// Payload: [`Payload::PayoutProof`] with the invoice Mostro paid, its
+    /// preimage and the amount, or none when Mostro has no proof to give.
     PurchaseCompleted,
     /// Mostro paid out a slashed bond's counterparty share successfully.
     /// Bond dual of [`Action::PurchaseCompleted`] (Mostro → winner): the
@@ -501,6 +504,29 @@ pub enum PaymentFailedReason {
     Unknown,
 }
 
+/// Proof of the payout to the buyer.
+///
+/// Sent inside a [`Payload::PayoutProof`] with [`Action::PurchaseCompleted`]
+/// so the buyer knows which invoice Mostro paid and holds the preimage that
+/// proves it. The payment hash is not carried: it is part of the invoice.
+///
+/// Neither serde nor [`MessageKind::verify`] checks the contents: a client
+/// that wants to check the preimage against the invoice does it on its own.
+///
+/// Unknown fields are ignored at deserialization time, so fields can be
+/// added later without breaking the clients of that day.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct PayoutProof {
+    /// The BOLT11 invoice Mostro paid. For a Lightning address, the invoice
+    /// Mostro obtained from it.
+    pub payment_request: String,
+    /// Payment preimage, hex encoded.
+    pub preimage: String,
+    /// Sats paid to the buyer, routing fees excluded. Needed because the
+    /// invoice may carry no amount.
+    pub amount: Amount,
+}
+
 /// Row-mapper used by `mostrod` when fetching metadata for session restore.
 ///
 /// Not intended as a general-purpose order representation — field names are
@@ -863,6 +889,9 @@ pub enum Payload {
     /// The real state of an order, carried by [`Action::AdminOrderInfo`]
     /// from Mostro to the admin or solver who asked. See [`OrderInfo`].
     OrderInfo(OrderInfo),
+    /// The invoice Mostro paid to the buyer, with its preimage and amount,
+    /// carried by [`Action::PurchaseCompleted`]. See [`PayoutProof`].
+    PayoutProof(PayoutProof),
 }
 
 #[allow(dead_code)]
@@ -1006,6 +1035,15 @@ impl MessageKind {
                 // Mostro's push / reply (the aggregate history).
                 matches!(&self.payload, None | Some(Payload::PaymentHistory(_)))
             }
+            Action::PurchaseCompleted => {
+                if self.id.is_none() {
+                    return false;
+                }
+                // Two valid shapes: no payload (Mostro has no proof to
+                // give) and the proof of the payout. Its contents are not
+                // checked here.
+                matches!(&self.payload, None | Some(Payload::PayoutProof(_)))
+            }
             Action::TakeSell
             | Action::TakeBuy
             | Action::FiatSent
@@ -1022,7 +1060,6 @@ impl MessageKind {
             | Action::DisputeInitiatedByYou
             | Action::DisputeInitiatedByPeer
             | Action::WaitingBuyerInvoice
-            | Action::PurchaseCompleted
             | Action::BondPayoutCompleted
             | Action::BondSlashed
             | Action::HoldInvoicePaymentAccepted
@@ -1054,6 +1091,7 @@ impl MessageKind {
                         | Some(Payload::PaymentHistory(_))
                         | Some(Payload::UserInfo(_))
                         | Some(Payload::OrderInfo(_))
+                        | Some(Payload::PayoutProof(_))
                 )
             }
             Action::LastTradeIndex | Action::RestoreSession => self.payload.is_none(),
@@ -1166,7 +1204,7 @@ impl MessageKind {
 mod test {
     use crate::message::{
         Action, BondPayoutRequest, CashuLockProof, CashuProofSignature, Message, MessageKind,
-        Payload, Peer,
+        Payload, PayoutProof, Peer,
     };
     use crate::order::SmallOrder;
     use crate::order_info::{
@@ -2518,6 +2556,238 @@ mod test {
                     "{action:?} must reject Payload::OrderInfo (id: {order_id:?})"
                 );
             }
+        }
+    }
+
+    fn sample_payout_proof() -> PayoutProof {
+        PayoutProof {
+            payment_request: "lnbc1500n1pexample".to_string(),
+            preimage: "ab".repeat(32),
+            amount: 150_000,
+        }
+    }
+
+    #[test]
+    fn test_payout_proof_wire_format() {
+        let payload = Payload::PayoutProof(sample_payout_proof());
+        let json = serde_json::to_value(&payload).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "payout_proof": {
+                    "payment_request": "lnbc1500n1pexample",
+                    "preimage": "ab".repeat(32),
+                    "amount": 150_000,
+                }
+            })
+        );
+
+        match serde_json::from_value::<Payload>(json).unwrap() {
+            Payload::PayoutProof(proof) => assert_eq!(proof, sample_payout_proof()),
+            other => panic!("expected a PayoutProof payload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_payout_proof_ignores_unknown_fields() {
+        // A newer daemon may add fields; a client built with this version
+        // must still read the ones it knows.
+        let json = serde_json::json!({
+            "payout_proof": {
+                "payment_request": "lnbc1500n1pexample",
+                "preimage": "ab".repeat(32),
+                "amount": 150_000,
+                "added_later": "ignored",
+            }
+        });
+        match serde_json::from_value::<Payload>(json).unwrap() {
+            Payload::PayoutProof(proof) => assert_eq!(proof, sample_payout_proof()),
+            other => panic!("expected a PayoutProof payload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_payout_proof_rejected_on_other_actions() {
+        // Payload::PayoutProof belongs to PurchaseCompleted; every other action
+        // refuses it. Listed explicitly (no strum): the exhaustiveness guard
+        // below forces a decision here when an Action variant is added.
+        let _exhaustive: fn(Action) = |a| match a {
+            Action::PurchaseCompleted => {}
+            Action::NewOrder
+            | Action::TakeSell
+            | Action::TakeBuy
+            | Action::PayInvoice
+            | Action::PayBondInvoice
+            | Action::FiatSent
+            | Action::FiatSentOk
+            | Action::Release
+            | Action::Released
+            | Action::Cancel
+            | Action::Canceled
+            | Action::CooperativeCancelInitiatedByYou
+            | Action::CooperativeCancelInitiatedByPeer
+            | Action::DisputeInitiatedByYou
+            | Action::DisputeInitiatedByPeer
+            | Action::CooperativeCancelAccepted
+            | Action::BuyerInvoiceAccepted
+            | Action::BondInvoiceAccepted
+            | Action::AdminOrderInfo
+            | Action::BondPayoutCompleted
+            | Action::BondSlashed
+            | Action::HoldInvoicePaymentAccepted
+            | Action::HoldInvoicePaymentSettled
+            | Action::HoldInvoicePaymentCanceled
+            | Action::WaitingSellerToPay
+            | Action::WaitingBuyerInvoice
+            | Action::AddInvoice
+            | Action::AddBondInvoice
+            | Action::BuyerTookOrder
+            | Action::Rate
+            | Action::RateUser
+            | Action::RateReceived
+            | Action::CantDo
+            | Action::Dispute
+            | Action::AdminCancel
+            | Action::AdminCanceled
+            | Action::AdminSettle
+            | Action::AdminSettled
+            | Action::AdminAddSolver
+            | Action::AdminTakeDispute
+            | Action::AdminTookDispute
+            | Action::PaymentFailed
+            | Action::InvoiceUpdated
+            | Action::SendDm
+            | Action::TradePubkey
+            | Action::RestoreSession
+            | Action::LastTradeIndex
+            | Action::UserInfo
+            | Action::Orders
+            | Action::AddCashuEscrow
+            | Action::CashuEscrowLocked
+            | Action::CashuPmSignature
+            | Action::DeclarePayer
+            | Action::PayerDeclared
+            | Action::PaymentHistory
+            | Action::ExportReputation
+            | Action::ReputationExported
+            | Action::ImportReputation
+            | Action::ReputationImported => {}
+        };
+
+        let id = uuid!("308e1272-d5f4-47e6-bd97-3504baea9c23");
+        for action in [
+            Action::NewOrder,
+            Action::TakeSell,
+            Action::TakeBuy,
+            Action::PayInvoice,
+            Action::PayBondInvoice,
+            Action::FiatSent,
+            Action::FiatSentOk,
+            Action::Release,
+            Action::Released,
+            Action::Cancel,
+            Action::Canceled,
+            Action::CooperativeCancelInitiatedByYou,
+            Action::CooperativeCancelInitiatedByPeer,
+            Action::DisputeInitiatedByYou,
+            Action::DisputeInitiatedByPeer,
+            Action::CooperativeCancelAccepted,
+            Action::BuyerInvoiceAccepted,
+            Action::BondInvoiceAccepted,
+            Action::AdminOrderInfo,
+            Action::BondPayoutCompleted,
+            Action::BondSlashed,
+            Action::HoldInvoicePaymentAccepted,
+            Action::HoldInvoicePaymentSettled,
+            Action::HoldInvoicePaymentCanceled,
+            Action::WaitingSellerToPay,
+            Action::WaitingBuyerInvoice,
+            Action::AddInvoice,
+            Action::AddBondInvoice,
+            Action::BuyerTookOrder,
+            Action::Rate,
+            Action::RateUser,
+            Action::RateReceived,
+            Action::CantDo,
+            Action::Dispute,
+            Action::AdminCancel,
+            Action::AdminCanceled,
+            Action::AdminSettle,
+            Action::AdminSettled,
+            Action::AdminAddSolver,
+            Action::AdminTakeDispute,
+            Action::AdminTookDispute,
+            Action::PaymentFailed,
+            Action::InvoiceUpdated,
+            Action::SendDm,
+            Action::TradePubkey,
+            Action::RestoreSession,
+            Action::LastTradeIndex,
+            Action::UserInfo,
+            Action::Orders,
+            Action::AddCashuEscrow,
+            Action::CashuEscrowLocked,
+            Action::CashuPmSignature,
+            Action::DeclarePayer,
+            Action::PayerDeclared,
+            Action::PaymentHistory,
+            Action::ExportReputation,
+            Action::ReputationExported,
+            Action::ImportReputation,
+            Action::ReputationImported,
+        ] {
+            let payload = Payload::PayoutProof(sample_payout_proof());
+            // With an id, and without one for the actions that carry none.
+            for order_id in [Some(id), None] {
+                let kind = MessageKind::new(
+                    order_id,
+                    Some(1),
+                    None,
+                    action.clone(),
+                    Some(payload.clone()),
+                );
+                assert!(
+                    !kind.verify(),
+                    "{action:?} must reject Payload::PayoutProof (id: {order_id:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_purchase_completed_accepts_payout_proof_or_none() {
+        let id = uuid!("308e1272-d5f4-47e6-bd97-3504baea9c23");
+        let kind =
+            |id, payload| MessageKind::new(id, None, None, Action::PurchaseCompleted, payload);
+        let proof = || Some(Payload::PayoutProof(sample_payout_proof()));
+
+        assert!(
+            kind(Some(id), None).verify(),
+            "purchase-completed without payload must verify"
+        );
+        assert!(
+            kind(Some(id), proof()).verify(),
+            "purchase-completed with a payout proof must verify"
+        );
+        assert!(
+            Message::Order(kind(Some(id), proof())).verify(),
+            "the order wrapper must admit it"
+        );
+
+        // The id is required in both shapes.
+        assert!(!kind(None, None).verify());
+        assert!(!kind(None, proof()).verify());
+
+        // Any other payload is refused.
+        for payload in [
+            Payload::TextMessage("paid".to_string()),
+            Payload::Amount(150_000),
+            Payload::PaymentRequest(None, "lnbc1500n1pexample".to_string(), None),
+        ] {
+            assert!(
+                !kind(Some(id), Some(payload.clone())).verify(),
+                "purchase-completed must reject {payload:?}"
+            );
         }
     }
 
