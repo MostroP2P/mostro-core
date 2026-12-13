@@ -597,6 +597,36 @@ mod tests {
         );
     }
 
+    /// CodeRabbit review on #198: what a receiver does with a field its build
+    /// does not know. Mostro nodes send unsigned, so a new optional field
+    /// (like `PaymentFailedInfo::reason`) does not break older clients. A
+    /// signed message does: the signature is checked against the message
+    /// re-serialized without the field.
+    #[test]
+    fn nip44_unknown_field_is_ignored_only_when_unsigned() {
+        let trade_keys = Keys::generate();
+        let receiver_keys = Keys::generate();
+        let message_json = r#"{"order":{"version":2,"request_id":null,"trade_index":null,"action":"payment-failed","payload":{"payment_failed":{"payment_attempts":3,"payment_retries_interval":60,"field_from_the_future":"x"}}}}"#;
+        let signature = Message::sign(message_json.to_string(), &trade_keys);
+        let open = |trade_sig: String| {
+            let plaintext = format!("[{message_json},{trade_sig},null]");
+            let event = wrap_raw_nip44(&trade_keys, receiver_keys.public_key(), &plaintext);
+            unwrap_message_nip44(&event, &receiver_keys)
+        };
+
+        let unsigned = open("null".to_string()).unwrap().expect("addressed to us");
+        assert!(matches!(
+            unsigned.message.get_inner_message_kind().payload,
+            Some(Payload::PaymentFailed(ref info)) if info.payment_attempts == 3
+        ));
+
+        let signed = open(format!("\"{signature}\""));
+        assert!(
+            matches!(signed, Err(MostroError::MostroInternalErr(_))),
+            "got {signed:?}",
+        );
+    }
+
     #[test]
     fn nip44_expiration_tag_is_set_when_provided() {
         let trade_keys = Keys::generate();

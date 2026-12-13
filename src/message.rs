@@ -481,6 +481,11 @@ pub struct PaymentFailedInfo {
     /// Optional on the wire in both directions: a daemon that predates the
     /// field sends no `reason` (parsed as `None`), and `None` is not
     /// serialized, so the payload stays byte-identical for older clients.
+    ///
+    /// Send it only in an unsigned message (`WrapOptions { signed: false, .. }`,
+    /// as Mostro nodes do). An older client ignores the field, but it checks a
+    /// trade signature against the message it re-serializes without it, and
+    /// rejects the whole message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<PaymentFailedReason>,
 }
