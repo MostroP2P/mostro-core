@@ -484,9 +484,9 @@ pub struct PaymentFailedInfo {
     ///
     /// Send it only as Mostro nodes do: unsigned (`WrapOptions { signed: false,
     /// .. }`) and with the same key as identity and trade key, so there is no
-    /// identity proof. An older client ignores the field, but it checks a trade
-    /// signature or an identity proof against the message it re-serializes
-    /// without it, and rejects the whole message.
+    /// identity proof. A client on mostro-core 0.17.5 or older ignores the
+    /// field, but it checks a trade signature or an identity proof against the
+    /// message it re-serializes without it, and rejects the whole message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<PaymentFailedReason>,
 }

@@ -36,6 +36,7 @@ use crate::prelude::{MostroError, ServiceError};
 use nostr::nips::nip44;
 use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 /// Options controlling how a Mostro message is wrapped.
 #[derive(Debug, Clone)]
@@ -79,8 +80,28 @@ pub struct UnwrappedMessage {
 }
 
 /// Inner content of a v2 event, before NIP-44 encryption:
-/// `[Message, trade_sig, [identity_pubkey, identity_sig]]`.
-type DirectTuple = (Message, Option<String>, Option<(String, String)>);
+/// `[Message, trade_sig, [identity_pubkey, identity_sig]]`. The message stays
+/// as the text that was received: that is what the signatures cover.
+type DirectTuple<'a> = (&'a RawValue, Option<String>, Option<(String, String)>);
+
+/// Whether `sig` is `pubkey`'s signature of the message as it was received
+/// (`received`), or as this build serializes it (`reserialized`). `payload`
+/// turns the message JSON into the signed payload.
+///
+/// The received text comes first: a field this build does not know is missing
+/// from the re-serialized one. The second covers a sender that signs the
+/// compact JSON but sends the message formatted another way.
+fn signature_covers_message(
+    received: &str,
+    reserialized: &str,
+    payload: impl Fn(&str) -> String,
+    pubkey: PublicKey,
+    sig: Signature,
+) -> bool {
+    Message::verify_signature(payload(received), pubkey, sig)
+        || (received != reserialized
+            && Message::verify_signature(payload(reserialized), pubkey, sig))
+}
 
 /// Payload the identity key signs for the v2 identity proof.
 ///
@@ -265,10 +286,13 @@ pub fn unwrap_message_nip44(
         Err(_) => return Ok(None),
     };
 
-    let (message, trade_sig, identity_proof): DirectTuple = serde_json::from_str(&plaintext)
+    let (received, trade_sig, identity_proof): DirectTuple = serde_json::from_str(&plaintext)
+        .map_err(|_| MostroError::MostroInternalErr(ServiceError::MessageSerializationError))?;
+    let received = received.get();
+    let message: Message = serde_json::from_str(received)
         .map_err(|_| MostroError::MostroInternalErr(ServiceError::MessageSerializationError))?;
 
-    let message_json = message.as_json().map_err(MostroError::MostroInternalErr)?;
+    let reserialized = message.as_json().map_err(MostroError::MostroInternalErr)?;
 
     let signature = match trade_sig {
         Some(s) => {
@@ -277,7 +301,8 @@ pub fn unwrap_message_nip44(
                     "malformed trade signature: {e}"
                 )))
             })?;
-            if !Message::verify_signature(message_json.clone(), event.pubkey, sig) {
+            if !signature_covers_message(received, &reserialized, str::to_string, event.pubkey, sig)
+            {
                 return Err(MostroError::MostroInternalErr(
                     ServiceError::UnexpectedError(
                         "trade signature does not verify against event author".to_string(),
@@ -301,8 +326,13 @@ pub fn unwrap_message_nip44(
                     "malformed identity signature: {e}"
                 )))
             })?;
-            let payload = identity_proof_payload(&event.pubkey, &message_json);
-            if !Message::verify_signature(payload, identity_pubkey, identity_sig) {
+            if !signature_covers_message(
+                received,
+                &reserialized,
+                |json| identity_proof_payload(&event.pubkey, json),
+                identity_pubkey,
+                identity_sig,
+            ) {
                 return Err(MostroError::MostroInternalErr(
                     ServiceError::UnexpectedError(
                         "identity signature does not verify against identity pubkey".to_string(),
