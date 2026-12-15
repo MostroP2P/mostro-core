@@ -470,7 +470,12 @@ type Amount = i64;
 /// Sent inside a [`Payload::PaymentFailed`] so the client knows how many
 /// retries to expect and how long to wait between them, and, when the
 /// daemon could tell, why the payment failed.
+///
+/// `#[non_exhaustive]`, so a new optional field does not break code outside
+/// this crate: build it with [`PaymentFailedInfo::new`] and
+/// [`PaymentFailedInfo::with_reason`].
 #[derive(Debug, Deserialize, Serialize, Clone)]
+#[non_exhaustive]
 pub struct PaymentFailedInfo {
     /// Maximum number of payment attempts Mostro will perform.
     pub payment_attempts: u32,
@@ -491,11 +496,36 @@ pub struct PaymentFailedInfo {
     pub reason: Option<PaymentFailedReason>,
 }
 
+impl PaymentFailedInfo {
+    /// Retry configuration with no reason.
+    pub fn new(payment_attempts: u32, payment_retries_interval: u32) -> Self {
+        Self {
+            payment_attempts,
+            payment_retries_interval,
+            reason: None,
+        }
+    }
+
+    /// The same configuration, saying why the payment failed.
+    pub fn with_reason(self, reason: PaymentFailedReason) -> Self {
+        Self {
+            reason: Some(reason),
+            ..self
+        }
+    }
+}
+
 /// Why a payment to the buyer failed, as carried in [`PaymentFailedInfo`].
 ///
 /// Serialized in kebab-case (`payee-unreachable`, `no-route`).
+///
+/// Every reason must stay a unit variant, sent as a plain string. A client
+/// maps a string it does not know to [`PaymentFailedReason::Unknown`], but
+/// `#[serde(other)]` catches only strings: a reason with data
+/// (`{"name":{...}}`) would make it reject the whole message.
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum PaymentFailedReason {
     /// The node right before the payee (typically the wallet's LSP) could
     /// not reach the payee: the buyer's wallet is offline. The buyer should
@@ -1842,6 +1872,42 @@ mod test {
 
         assert_eq!(info.payment_attempts, 3);
         assert_eq!(info.reason, Some(PaymentFailedReason::Unknown));
+    }
+
+    #[test]
+    fn test_payment_failed_info_new_has_no_reason() {
+        let info = crate::message::PaymentFailedInfo::new(3, 60);
+
+        assert_eq!(info.payment_attempts, 3);
+        assert_eq!(info.payment_retries_interval, 60);
+        assert_eq!(info.reason, None);
+    }
+
+    #[test]
+    fn test_payment_failed_info_with_reason_sets_it() {
+        use crate::message::{PaymentFailedInfo, PaymentFailedReason};
+
+        let info = PaymentFailedInfo::new(3, 60).with_reason(PaymentFailedReason::NoRoute);
+
+        assert_eq!(info.payment_attempts, 3);
+        assert_eq!(info.reason, Some(PaymentFailedReason::NoRoute));
+    }
+
+    // An intermediary that re-serializes a reason it did not know emits it as
+    // `unknown`, which every client parses back as `Unknown`.
+    #[test]
+    fn test_payment_failed_unknown_reason_serializes_as_unknown() {
+        use crate::message::{PaymentFailedInfo, PaymentFailedReason};
+        let info = PaymentFailedInfo::new(3, 60).with_reason(PaymentFailedReason::Unknown);
+
+        let json = serde_json::to_string(&info).unwrap();
+        let decoded: PaymentFailedInfo = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(
+            json,
+            r#"{"payment_attempts":3,"payment_retries_interval":60,"reason":"unknown"}"#
+        );
+        assert_eq!(decoded.reason, Some(PaymentFailedReason::Unknown));
     }
 
     #[test]
