@@ -67,9 +67,16 @@ impl Default for WrapOptions {
 pub struct UnwrappedMessage {
     /// The logical Mostro message.
     pub message: Message,
-    /// Signature of the JSON-serialized `Message`, produced with the sender's
-    /// trade keys. Present only when the sender set `signed = true`.
+    /// The sender's trade-key signature of [`UnwrappedMessage::signed_json`].
+    /// Present only when the sender set `signed = true`.
+    ///
+    /// It covers the message as it was sent, which may hold fields this build
+    /// does not know: verify it against `signed_json`, not against
+    /// `message.as_json()`.
     pub signature: Option<Signature>,
+    /// The message JSON that `signature` covers, present with it. Keep the two
+    /// together to verify the signature later, e.g. as dispute evidence.
+    pub signed_json: Option<String>,
     /// Event author — the sender's trade public key.
     pub sender: PublicKey,
     /// The sender's long-lived identity public key, proven inside the
@@ -84,23 +91,35 @@ pub struct UnwrappedMessage {
 /// as the text that was received: that is what the signatures cover.
 type DirectTuple<'a> = (&'a RawValue, Option<String>, Option<(String, String)>);
 
-/// Whether `sig` is `pubkey`'s signature of the message as it was received
-/// (`received`), or as this build serializes it (`reserialized`). `payload`
-/// turns the message JSON into the signed payload.
+/// The message JSON that `sig` is `pubkey`'s signature of: the message as it
+/// was received (`received`), or as this build serializes it
+/// (`reserialized`). `None` when it covers neither. `payload` turns the
+/// message JSON into the signed payload.
 ///
 /// The received text comes first: a field this build does not know is missing
 /// from the re-serialized one. The second covers a sender that signs the
 /// compact JSON but sends the message formatted another way.
-fn signature_covers_message(
-    received: &str,
-    reserialized: &str,
+///
+/// Known property of that fallback, which predates checking the received
+/// text: a field this build does not know may be outside the signature, since
+/// the re-serialized text drops it. Only the holder of the signing key can
+/// build such a message; the returned text shows what the signature covers.
+fn signed_text<'a>(
+    received: &'a str,
+    reserialized: &'a str,
     payload: impl Fn(&str) -> String,
     pubkey: PublicKey,
     sig: Signature,
-) -> bool {
-    Message::verify_signature(payload(received), pubkey, sig)
-        || (received != reserialized
-            && Message::verify_signature(payload(reserialized), pubkey, sig))
+) -> Option<&'a str> {
+    if Message::verify_signature(payload(received), pubkey, sig) {
+        Some(received)
+    } else if received != reserialized
+        && Message::verify_signature(payload(reserialized), pubkey, sig)
+    {
+        Some(reserialized)
+    } else {
+        None
+    }
 }
 
 /// Payload the identity key signs for the v2 identity proof.
@@ -294,24 +313,22 @@ pub fn unwrap_message_nip44(
 
     let reserialized = message.as_json().map_err(MostroError::MostroInternalErr)?;
 
-    let signature = match trade_sig {
+    let (signature, signed_json) = match trade_sig {
         Some(s) => {
             let sig = Signature::from_str(&s).map_err(|e| {
                 MostroError::MostroInternalErr(ServiceError::UnexpectedError(format!(
                     "malformed trade signature: {e}"
                 )))
             })?;
-            if !signature_covers_message(received, &reserialized, str::to_string, event.pubkey, sig)
-            {
-                return Err(MostroError::MostroInternalErr(
-                    ServiceError::UnexpectedError(
+            let signed = signed_text(received, &reserialized, str::to_string, event.pubkey, sig)
+                .ok_or_else(|| {
+                    MostroError::MostroInternalErr(ServiceError::UnexpectedError(
                         "trade signature does not verify against event author".to_string(),
-                    ),
-                ));
-            }
-            Some(sig)
+                    ))
+                })?;
+            (Some(sig), Some(signed.to_string()))
         }
-        None => None,
+        None => (None, None),
     };
 
     let identity = match identity_proof {
@@ -326,13 +343,15 @@ pub fn unwrap_message_nip44(
                     "malformed identity signature: {e}"
                 )))
             })?;
-            if !signature_covers_message(
+            if signed_text(
                 received,
                 &reserialized,
                 |json| identity_proof_payload(&event.pubkey, json),
                 identity_pubkey,
                 identity_sig,
-            ) {
+            )
+            .is_none()
+            {
                 return Err(MostroError::MostroInternalErr(
                     ServiceError::UnexpectedError(
                         "identity signature does not verify against identity pubkey".to_string(),
@@ -347,6 +366,7 @@ pub fn unwrap_message_nip44(
     Ok(Some(UnwrappedMessage {
         message,
         signature,
+        signed_json,
         sender: event.pubkey,
         identity,
         created_at: event.created_at,
@@ -708,6 +728,59 @@ mod tests {
             .unwrap()
             .expect("addressed to us");
         assert!(unwrapped.signature.is_some());
+        assert_eq!(unwrapped.signed_json, Some(message.as_json().unwrap()));
+    }
+
+    // `signed_json` is the text the trade signature covers, so a consumer can
+    // store it with the signature and verify the pair later.
+    #[test]
+    fn nip44_signed_json_is_the_text_the_signature_covers() {
+        let trade_keys = Keys::generate();
+        let json = MESSAGE_WITH_UNKNOWN_FIELD;
+        let sig = Message::sign(json.to_string(), &trade_keys);
+
+        let unwrapped = open_raw_tuple(&trade_keys, json, Some(sig.to_string()), None)
+            .unwrap()
+            .expect("addressed to us");
+
+        let signed_json = unwrapped.signed_json.expect("signed");
+        assert_eq!(signed_json, json);
+        assert!(Message::verify_signature(
+            signed_json,
+            unwrapped.sender,
+            unwrapped.signature.expect("signed"),
+        ));
+    }
+
+    #[test]
+    fn nip44_unsigned_message_has_no_signed_json() {
+        let trade_keys = Keys::generate();
+
+        let unwrapped = open_raw_tuple(&trade_keys, MESSAGE_WITH_UNKNOWN_FIELD, None, None)
+            .unwrap()
+            .expect("addressed to us");
+
+        assert_eq!(unwrapped.signature, None);
+        assert_eq!(unwrapped.signed_json, None);
+    }
+
+    // Known property of the fallback, as before signatures covered the received
+    // text: a field this build does not know may sit outside the signature. The
+    // message is accepted, and `signed_json` shows what the signature covers.
+    #[test]
+    fn nip44_unknown_field_outside_the_signature_is_accepted_but_not_signed() {
+        let trade_keys = Keys::generate();
+        let with_field = MESSAGE_WITH_UNKNOWN_FIELD;
+        let message = Message::from_json(with_field).unwrap();
+        let without_field = message.as_json().unwrap();
+        assert!(!without_field.contains("field_from_the_future"));
+        let sig = Message::sign(without_field.clone(), &trade_keys).to_string();
+
+        let unwrapped = open_raw_tuple(&trade_keys, with_field, Some(sig), None)
+            .expect("the fallback accepts it")
+            .expect("addressed to us");
+
+        assert_eq!(unwrapped.signed_json, Some(without_field));
     }
 
     #[test]
