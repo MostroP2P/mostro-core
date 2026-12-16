@@ -166,8 +166,10 @@ impl SolverDisputeInfo {
     ///
     /// When a [`User`] is provided, the corresponding privacy flag is set to
     /// `false` and a [`UserInfo`] snapshot is included (rating, reviews,
-    /// operating days computed from `created_at`). When a [`User`] is `None`,
-    /// the party is considered to be operating in full privacy mode.
+    /// operating days computed from `created_at`). A `created_at` in the
+    /// future counts as zero days, and one before the epoch counts from the
+    /// epoch, so neither can overflow the subtraction. When a [`User`] is
+    /// `None`, the party is considered to be operating in full privacy mode.
     pub fn new(
         order: &Order,
         dispute: &Dispute,
@@ -183,7 +185,14 @@ impl SolverDisputeInfo {
 
         if let Some(initiator) = initiator {
             let now = Timestamp::now();
-            let initiator_operating_days = (now.as_secs() - initiator.created_at as u64) / 86400;
+            // A future `created_at` underflows a bare `u64` subtraction
+            // (panic in debug, wrap in release). A negative one casts to a
+            // huge `u64` and does the same. Clamp pre-epoch stamps to 0,
+            // matching `day_truncate`, then saturating-subtract.
+            let initiator_operating_days = now
+                .as_secs()
+                .saturating_sub(initiator.created_at.max(0) as u64)
+                / 86400;
             initiator_info = Some(UserInfo {
                 rating: initiator.total_rating,
                 reviews: initiator.total_reviews,
@@ -194,7 +203,12 @@ impl SolverDisputeInfo {
         }
         if let Some(counterpart) = counterpart {
             let now = Timestamp::now();
-            let couterpart_operating_days = (now.as_secs() - counterpart.created_at as u64) / 86400;
+            // Same saturation as the initiator: a future or negative
+            // `created_at` must not overflow.
+            let couterpart_operating_days = now
+                .as_secs()
+                .saturating_sub(counterpart.created_at.max(0) as u64)
+                / 86400;
             counterpart_info = Some(UserInfo {
                 rating: counterpart.total_rating,
                 reviews: counterpart.total_reviews,
@@ -255,7 +269,9 @@ impl Dispute {
 
 #[cfg(test)]
 mod tests {
-    use super::Status;
+    use super::{Dispute, SolverDisputeInfo, Status};
+    use crate::{order::Order, user::User};
+    use nostr::types::Timestamp;
     use std::str::FromStr;
 
     const ALL: [Status; 6] = [
@@ -295,5 +311,41 @@ mod tests {
     #[test]
     fn unknown_status_does_not_parse() {
         assert!(Status::from_str("cooperative-cancel").is_err());
+    }
+
+    /// A `created_at` later than the node clock used to underflow the `u64`
+    /// subtraction in `SolverDisputeInfo::new`: debug builds panic while
+    /// answering `AdminTakeDispute`, release builds wrap into a huge day
+    /// count. A negative stamp casts to a huge `u64` and does the same, so
+    /// it is counted from the epoch instead.
+    #[test]
+    fn future_created_at_yields_zero_operating_days() {
+        let now = Timestamp::now().as_secs();
+        let future = now as i64 + 86_400;
+        let info = SolverDisputeInfo::new(
+            &Order::default(),
+            &Dispute::default(),
+            "initiator-trade-key".to_string(),
+            Some(User {
+                created_at: -1,
+                ..User::default()
+            }),
+            Some(User {
+                created_at: future,
+                ..User::default()
+            }),
+        );
+
+        let initiator = info.initiator_info.expect("initiator is not private");
+        assert_eq!(initiator.operating_days, 0);
+
+        let counterpart = info.counterpart_info.expect("counterpart is not private");
+        let days_since_epoch = Timestamp::now().as_secs() / 86400;
+        assert!(
+            counterpart.operating_days == now / 86400
+                || counterpart.operating_days == days_since_epoch,
+            "negative created_at should count from the epoch, got {}",
+            counterpart.operating_days
+        );
     }
 }
