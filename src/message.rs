@@ -528,8 +528,11 @@ impl PaymentFailedInfo {
 #[non_exhaustive]
 pub enum PaymentFailedReason {
     /// The node right before the payee (typically the wallet's LSP) could
-    /// not reach the payee: the buyer's wallet is offline. The buyer should
-    /// open the wallet and keep it open until the payment arrives.
+    /// not deliver the payment to it. Most likely the buyer's wallet is
+    /// offline, so the buyer should open the wallet and keep it open until the
+    /// payment arrives. It can also be a lack of inbound liquidity at the last
+    /// hop with the wallet open, so present it as the likely cause, not a
+    /// certain one.
     PayeeUnreachable,
     /// No route to the payee was found within the routing fee cap.
     NoRoute,
@@ -1751,11 +1754,7 @@ mod test {
         let uuid = uuid!("308e1272-d5f4-47e6-bd97-3504baea9c23");
 
         // Test PaymentFailedInfo serialization and deserialization
-        let payment_failed_info = crate::message::PaymentFailedInfo {
-            payment_attempts: 3,
-            payment_retries_interval: 60,
-            reason: None,
-        };
+        let payment_failed_info = crate::message::PaymentFailedInfo::new(3, 60);
 
         let payload = Payload::PaymentFailed(payment_failed_info);
         let message = Message::Order(MessageKind::new(
@@ -1820,11 +1819,7 @@ mod test {
 
     #[test]
     fn test_payment_failed_without_reason_serializes_as_before() {
-        let info = crate::message::PaymentFailedInfo {
-            payment_attempts: 3,
-            payment_retries_interval: 60,
-            reason: None,
-        };
+        let info = crate::message::PaymentFailedInfo::new(3, 60);
 
         let json = serde_json::to_string(&info).unwrap();
 
@@ -1842,11 +1837,7 @@ mod test {
             (PaymentFailedReason::NoRoute, "no-route"),
         ];
         for (reason, wire) in cases {
-            let info = PaymentFailedInfo {
-                payment_attempts: 3,
-                payment_retries_interval: 60,
-                reason: Some(reason),
-            };
+            let info = PaymentFailedInfo::new(3, 60).with_reason(reason);
 
             let json = serde_json::to_string(&info).unwrap();
             let decoded: PaymentFailedInfo = serde_json::from_str(&json).unwrap();
