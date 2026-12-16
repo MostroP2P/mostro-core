@@ -63,7 +63,12 @@ impl Default for WrapOptions {
 
 /// A Mostro message recovered from an incoming event, plus the sender and
 /// identity it proves.
+///
+/// `#[non_exhaustive]`, so a new field does not break code outside this
+/// crate: build one with [`UnwrappedMessage::new`] and
+/// [`UnwrappedMessage::with_signature`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct UnwrappedMessage {
     /// The logical Mostro message.
     pub message: Message,
@@ -74,8 +79,13 @@ pub struct UnwrappedMessage {
     /// does not know: verify it against `signed_json`, not against
     /// `message.as_json()`.
     pub signature: Option<Signature>,
-    /// The message JSON that `signature` covers, present with it. Keep the two
-    /// together to verify the signature later, e.g. as dispute evidence.
+    /// The message JSON that the trade signature (`signature`) covers,
+    /// present with it. Keep the two together to verify the signature later,
+    /// e.g. as dispute evidence.
+    ///
+    /// It is the text of the trade signature only. The identity proof is
+    /// checked on its own and may cover the other text: the message as
+    /// received or as this build serializes it.
     pub signed_json: Option<String>,
     /// Event author — the sender's trade public key.
     pub sender: PublicKey,
@@ -84,6 +94,34 @@ pub struct UnwrappedMessage {
     pub identity: PublicKey,
     /// Event `created_at` timestamp.
     pub created_at: Timestamp,
+}
+
+impl UnwrappedMessage {
+    /// An unsigned message from `sender` (the trade key), proving `identity`.
+    pub fn new(
+        message: Message,
+        sender: PublicKey,
+        identity: PublicKey,
+        created_at: Timestamp,
+    ) -> Self {
+        Self {
+            message,
+            signature: None,
+            signed_json: None,
+            sender,
+            identity,
+            created_at,
+        }
+    }
+
+    /// The same message, with the trade signature and the JSON it covers.
+    pub fn with_signature(self, signature: Signature, signed_json: String) -> Self {
+        Self {
+            signature: Some(signature),
+            signed_json: Some(signed_json),
+            ..self
+        }
+    }
 }
 
 /// Inner content of a v2 event, before NIP-44 encryption:
@@ -313,7 +351,7 @@ pub fn unwrap_message_nip44(
 
     let reserialized = message.as_json().map_err(MostroError::MostroInternalErr)?;
 
-    let (signature, signed_json) = match trade_sig {
+    let trade_signature = match trade_sig {
         Some(s) => {
             let sig = Signature::from_str(&s).map_err(|e| {
                 MostroError::MostroInternalErr(ServiceError::UnexpectedError(format!(
@@ -326,9 +364,9 @@ pub fn unwrap_message_nip44(
                         "trade signature does not verify against event author".to_string(),
                     ))
                 })?;
-            (Some(sig), Some(signed.to_string()))
+            Some((sig, signed.to_string()))
         }
-        None => (None, None),
+        None => None,
     };
 
     let identity = match identity_proof {
@@ -363,13 +401,10 @@ pub fn unwrap_message_nip44(
         None => event.pubkey,
     };
 
-    Ok(Some(UnwrappedMessage {
-        message,
-        signature,
-        signed_json,
-        sender: event.pubkey,
-        identity,
-        created_at: event.created_at,
+    let unwrapped = UnwrappedMessage::new(message, event.pubkey, identity, event.created_at);
+    Ok(Some(match trade_signature {
+        Some((sig, signed_json)) => unwrapped.with_signature(sig, signed_json),
+        None => unwrapped,
     }))
 }
 
@@ -729,6 +764,73 @@ mod tests {
             .expect("addressed to us");
         assert!(unwrapped.signature.is_some());
         assert_eq!(unwrapped.signed_json, Some(message.as_json().unwrap()));
+    }
+
+    // An identity proof over the compact JSON, with the message sent formatted
+    // another way, was accepted before and must stay accepted.
+    #[test]
+    fn nip44_identity_proof_of_the_reserialized_message_still_verifies() {
+        let identity_keys = Keys::generate();
+        let trade_keys = Keys::generate();
+        let message = sample_order_message(Some(7));
+        let payload = identity_proof_payload(&trade_keys.public_key(), &message.as_json().unwrap());
+        let proof = (
+            identity_keys.public_key().to_hex(),
+            Message::sign(payload, &identity_keys).to_string(),
+        );
+        let spaced = serde_json::to_string_pretty(&message).unwrap();
+
+        let unwrapped = open_raw_tuple(&trade_keys, &spaced, None, Some(proof))
+            .expect("the identity proof verifies")
+            .expect("addressed to us");
+
+        assert_eq!(unwrapped.identity, identity_keys.public_key());
+    }
+
+    // Each signature is checked on its own: the trade signature may cover the
+    // received text while the identity proof covers the re-serialized one.
+    // `signed_json` follows the trade signature.
+    #[test]
+    fn nip44_signatures_may_cover_different_texts() {
+        let identity_keys = Keys::generate();
+        let trade_keys = Keys::generate();
+        let message = sample_order_message(Some(7));
+        let compact = message.as_json().unwrap();
+        let spaced = serde_json::to_string_pretty(&message).unwrap();
+        let trade_sig = Message::sign(spaced.clone(), &trade_keys).to_string();
+        let payload = identity_proof_payload(&trade_keys.public_key(), &compact);
+        let proof = (
+            identity_keys.public_key().to_hex(),
+            Message::sign(payload, &identity_keys).to_string(),
+        );
+
+        let unwrapped = open_raw_tuple(&trade_keys, &spaced, Some(trade_sig), Some(proof))
+            .expect("both signatures verify")
+            .expect("addressed to us");
+
+        assert_eq!(unwrapped.identity, identity_keys.public_key());
+        assert_eq!(unwrapped.signed_json, Some(spaced));
+    }
+
+    #[test]
+    fn unwrapped_message_constructor_pairs_signature_and_signed_json() {
+        let keys = Keys::generate();
+        let message = sample_order_message(Some(1));
+        let json = message.as_json().unwrap();
+        let sig = Message::sign(json.clone(), &keys);
+
+        let unsigned = UnwrappedMessage::new(
+            message,
+            keys.public_key(),
+            keys.public_key(),
+            Timestamp::from_secs(1),
+        );
+        assert_eq!(unsigned.signature, None);
+        assert_eq!(unsigned.signed_json, None);
+
+        let signed = unsigned.with_signature(sig, json.clone());
+        assert_eq!(signed.signature, Some(sig));
+        assert_eq!(signed.signed_json, Some(json));
     }
 
     // `signed_json` is the text the trade signature covers, so a consumer can
